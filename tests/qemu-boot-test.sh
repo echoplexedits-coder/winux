@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# WINUX 11 — automated QEMU boot test (BIOS or UEFI), Phase 2.
+# WINUX 11 — automated QEMU boot test (BIOS or UEFI), Phase 3.
 #
-# Boots dist/winux11.iso headless with -serial stdio and requires BOTH:
-#   [WINUX-BOOT-OK]       — subsystems initialised (list grows each phase)
+# Boots dist/winux11.iso headless, attaches dist/testdisk.img as the IDE
+# primary master so the FAT32 self-test exercises a real volume, and
+# requires:
+#   [WINUX-BOOT-OK]       — subsystems initialised (incl. pci/ata/fat32)
 #   [WINUX-BOOT-COMPLETE] — self-tests passed, kernel idle
-# Phase 2 self-tests (vmm map/read/write, kmalloc round-trip, PIT tick)
-# run before the markers print, so a PASS proves they really executed.
-# [WINUX-PANIC] at any point is an immediate FAIL. Logs go to
-# docs/test-results/<timestamp>-<mode>.log from the actual run only.
+# The filesystem self-tests (RamFS + FAT32 when disk present) run before
+# the markers print, so PASS is real evidence. [WINUX-PANIC] fails loudly.
+# Logs go to docs/test-results/<timestamp>-<mode>.log from the actual run.
 #
 # Usage: tests/qemu-boot-test.sh bios|uefi [iso]
 set -euo pipefail
 
 MODE="${1:?usage: qemu-boot-test.sh bios|uefi}"
 ISO="${2:-dist/winux11.iso}"
+DISK="${WINUX_TESTDISK:-dist/testdisk.img}"
 TIMEOUT="${WINUX_BOOT_TIMEOUT:-90}"
 LOGDIR="docs/test-results"
 mkdir -p "$LOGDIR"
@@ -21,6 +23,12 @@ STAMP="$(date -u +%Y%m%d-%H%M%S)"
 LOG="$LOGDIR/$STAMP-$MODE.log"
 
 QEMU_ARGS=(-m 512M -cdrom "$ISO" -serial stdio -display none -no-reboot)
+
+if [ -f "$DISK" ]; then
+    QEMU_ARGS+=(-drive "file=$DISK,format=raw,if=ide")
+else
+    echo "note: no test disk at $DISK — FAT32 self-test will report 'skipped'" | tee "$LOG"
+fi
 
 case "$MODE" in
     bios) : ;;
@@ -32,7 +40,7 @@ case "$MODE" in
     *) echo "mode must be bios or uefi" >&2; exit 2 ;;
 esac
 
-echo "[$MODE] booting $ISO (timeout ${TIMEOUT}s)..." | tee "$LOG"
+echo "[$MODE] booting $ISO (timeout ${TIMEOUT}s)..." | tee -a "$LOG"
 
 timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_ARGS[@]}" 2>&1 | tee -a "$LOG"
 
