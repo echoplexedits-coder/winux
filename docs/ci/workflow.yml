@@ -16,15 +16,18 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq nasm xorriso qemu-system-x86 ovmf mtools gcc-multilib
+          sudo apt-get install -y -qq nasm xorriso qemu-system-x86 ovmf mtools gcc-multilib dosfstools
 
       - name: Fetch Limine
         run: |
-          chmod +x build/fetch-limine.sh build/make-iso.sh tests/qemu-boot-test.sh
+          chmod +x build/fetch-limine.sh build/make-iso.sh build/make-testdisk.sh tests/qemu-boot-test.sh
           ./build/fetch-limine.sh
 
       - name: Build kernel + ISO
         run: make iso
+
+      - name: Build FAT32 test disk
+        run: make testdisk
 
       - name: BIOS boot test
         run: make test-bios
