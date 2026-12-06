@@ -1,14 +1,14 @@
-/* WINUX 11 — kernel main (Phase 2)
+/* WINUX 11 — kernel main (Phase 3)
  *
  * Boot order (each step validated, each failure loud):
  *   serial -> framebuffer -> HHDM -> PMM -> GDT/IDT -> VMM -> heap ->
- *   PIC/IRQ -> PIT timer -> self-tests -> boot markers.
+ *   PIC/IRQ -> PIT timer -> VFS/RamFS + system tree -> self-tests ->
+ *   boot markers.
  *
- * Phase 2 self-tests run on every boot (and in CI): the VMM must map and
- * read a fresh page, the heap must round-trip allocations, and the timer
- * must actually tick forward. A failure panics before the markers print,
- * so a green CI boot proves all three subsystems work on real hardware
- * emulation — no claims without evidence.
+ * Self-tests run on every boot (and in CI). Phase 3 adds the filesystem
+ * self-test: the Windows-inspired directory tree must exist, a file must
+ * round-trip through create/write/read/delete. A failure panics before
+ * the markers print, so a green CI boot is real evidence.
  */
 
 #include <stdint.h>
@@ -26,6 +26,8 @@
 #include "idt.h"
 #include "irq.h"
 #include "timer.h"
+#include "vfs.h"
+#include "ramfs.h"
 #include "limine.h"
 
 /* Limine requests. Statically linked magic/rev IDs must match the protocol. */
@@ -87,8 +89,6 @@ static void validate_response(uint64_t response, const char *what) {
 }
 
 static void selftest_vmm(void) {
-    /* Map a fresh page at a scratch higher-half address and prove
-     * read/write works through the new tables. */
     const uint64_t test_vaddr = 0xFFFFFD0000000000ULL;
     uint64_t paddr = pmm_alloc_page();
     vmm_map_page(test_vaddr, paddr, VMM_FLAGS_KERNEL);
@@ -105,7 +105,6 @@ static void selftest_vmm(void) {
 }
 
 static void selftest_kmalloc(void) {
-    /* Round-trip a few sizes, including one that forces a heap grow. */
     for (int i = 0; i < 8; i++) {
         uint64_t sizes[3] = {32, 512, 65536};
         void *ptrs[3];
@@ -124,18 +123,78 @@ static void selftest_kmalloc(void) {
 }
 
 static void selftest_timer(void) {
-    /* The PIT must advance the millisecond counter while we hlt. */
     uint64_t start = timer_millis();
     while (timer_millis() - start < 50) {
         __asm__ volatile ("hlt");
     }
     uint64_t elapsed = timer_millis() - start;
-    /* 50 ms requested; QEMU timing can drift, so accept >= 25 ms as proof
-     * the IRQ path works at all. A dead timer would show ~0 ms. */
     if (elapsed < 25) {
         panicf("timer selftest: PIT not advancing");
     }
     kprintf("  selftest: timer ticked %llu ms\n", (unsigned long long)elapsed);
+}
+
+/* Windows-inspired system tree, created at every boot on RamFS. */
+static void create_system_tree(void) {
+    static const char *dirs[] = {
+        "/Windows", "/Windows/System32", "/Windows/Fonts",
+        "/System", "/Users", "/Users/Default",
+        "/Program Files", "/ProgramData", "/Recovery", "/Temp",
+        NULL
+    };
+    for (int i = 0; dirs[i] != NULL; i++) {
+        if (vfs_mkdir(dirs[i]) != 0) {
+            panicf("fs init: mkdir failed for system dir");
+        }
+    }
+
+    /* Seed a few real files so the tree is not empty at boot. */
+    const char *ver = "WINUX 11 (Phase 3)\r\n";
+    if (ramfs_write_file("/Windows/winver.txt", ver, 18) != 0) {
+        panicf("fs init: seed file failed");
+    }
+    const char *license =
+        "WINUX 11 — original branding, independently developed.\r\n"
+        "Not affiliated with Microsoft or Windows.\r\n";
+    if (ramfs_write_file("/Windows/license.txt", license, 92) != 0) {
+        panicf("fs init: license file failed");
+    }
+    kprintf("  fs: system tree created (Windows System Users Program Files "
+            "ProgramData Recovery Temp)\n");
+}
+
+static void selftest_fs(void) {
+    /* Directory presence via stat(). */
+    static const char *check_dirs[] = {
+        "/Windows", "/System", "/Users", "/Program Files",
+        "/ProgramData", "/Recovery", "/Temp", NULL
+    };
+    for (int i = 0; check_dirs[i] != NULL; i++) {
+        struct vfs_stat st;
+        if (vfs_stat(check_dirs[i], &st) != 0 || st.type != VFS_TYPE_DIR) {
+            panicf("fs selftest: missing system dir");
+        }
+    }
+
+    /* File round-trip: write, read back, compare, delete, stat-must-fail. */
+    const char *msg = "winux persistence probe";
+    char back[32];
+    if (ramfs_write_file("/Temp/selftest.txt", msg, 23) != 0) {
+        panicf("fs selftest: write failed");
+    }
+    memset(back, 0, sizeof(back));
+    uint64_t got = ramfs_read_file("/Temp/selftest.txt", back, sizeof(back) - 1);
+    if (got != 23 || strncmp(back, msg, 23) != 0) {
+        panicf("fs selftest: readback mismatch");
+    }
+    if (vfs_delete("/Temp/selftest.txt") != 0) {
+        panicf("fs selftest: delete failed");
+    }
+    struct vfs_stat st;
+    if (vfs_stat("/Temp/selftest.txt", &st) == 0) {
+        panicf("fs selftest: deleted file still statable");
+    }
+    kprintf("  selftest: fs create/read/write/delete ok\n");
 }
 
 void kmain(uint64_t requests_addr) {
@@ -143,7 +202,6 @@ void kmain(uint64_t requests_addr) {
 
     serial_init();
 
-    /* Framebuffer must exist; the whole Phase-5+ desktop depends on it. */
     validate_response(framebuffer_request.response, 0);
     struct limine_framebuffer_response *fb_resp =
         (struct limine_framebuffer_response *)framebuffer_request.response;
@@ -157,14 +215,12 @@ void kmain(uint64_t requests_addr) {
         (struct limine_hhdm_response *)hhdm_request.response;
     g_hhdm_offset = hhdm_resp->offset;
 
-    /* Console comes first so panics are visible on screen. */
     console_init(g_fb);
-    kprintf("WINUX 11 kernel booting (Phase 2)\n");
+    kprintf("WINUX 11 kernel booting (Phase 3)\n");
     kprintf("  framebuffer: %llux%llu, stride %llu, bpp %u\n",
             g_fb->width, g_fb->height, g_fb->pitch, g_fb->bpp);
     kprintf("  hhdm offset: %llx\n", g_hhdm_offset);
 
-    /* Memory map must exist before the PMM can be built. */
     validate_response(memmap_request.response, 0);
     struct limine_memmap_response *mm_resp =
         (struct limine_memmap_response *)memmap_request.response;
@@ -182,7 +238,13 @@ void kmain(uint64_t requests_addr) {
     timer_init();
     irq_init();
 
-    /* Command line (optional response — installer/debug flags come later). */
+    vfs_init();
+    if (ramfs_init() != 0) {
+        panicf("ramfs mount failed");
+    }
+    create_system_tree();
+
+    /* Command line (optional response). */
     if (cmdline_request.response != 0) {
         struct limine_executable_cmdline_response *cl =
             (struct limine_executable_cmdline_response *)cmdline_request.response;
@@ -191,13 +253,14 @@ void kmain(uint64_t requests_addr) {
         }
     }
 
-    /* Phase 2 self-tests — a green boot marker proves these passed. */
+    /* Self-tests — a green boot marker proves these passed. */
     selftest_vmm();
     selftest_kmalloc();
     selftest_timer();
+    selftest_fs();
 
     /* Automated boot-test markers. tests/ asserts these on the serial log. */
-    kprintf("[WINUX-BOOT-OK] framebuffer pmm gdt idt vmm kmalloc timer irq\n");
+    kprintf("[WINUX-BOOT-OK] framebuffer pmm gdt idt vmm kmalloc timer irq vfs ramfs\n");
     kprintf("[WINUX-BOOT-COMPLETE]\n");
 
     for (;;) {
