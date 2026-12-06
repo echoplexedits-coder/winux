@@ -1,0 +1,5 @@
+dist/
+build/iso_root/
+thirdparty/
+*.o
+docs/test-results/*.log
