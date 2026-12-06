@@ -1,0 +1,60 @@
+name: build-and-boot-test
+
+on:
+  push:
+    branches: [main, "phase-*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nasm xorriso qemu-system-x86 ovmf mtools gcc-multilib
+
+      - name: Fetch Limine
+        run: |
+          chmod +x build/fetch-limine.sh build/make-iso.sh tests/qemu-boot-test.sh
+          ./build/fetch-limine.sh
+
+      - name: Build kernel + ISO
+        run: make iso
+
+      - name: BIOS boot test
+        run: make test-bios
+
+      - name: UEFI boot test
+        run: make test-uefi
+        env:
+          OVMF_CODE: /usr/share/OVMF/OVMF_CODE.fd
+
+      - name: Collect results
+        if: always()
+        run: |
+          mkdir -p artifacts
+          cp -r docs/test-results/* artifacts/ 2>/dev/null || true
+          cp dist/checksums.txt artifacts/ 2>/dev/null || true
+          ls -la dist/
+
+      - name: Upload ISO artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: winux11-iso
+          path: |
+            dist/winux11.iso
+            dist/winux11-debug.iso
+            dist/checksums.txt
+          if-no-files-found: error
+
+      - name: Upload test logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-test-logs
+          path: artifacts/
