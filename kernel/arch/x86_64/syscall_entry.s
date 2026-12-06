@@ -1,8 +1,12 @@
 ; WINUX 11 — syscall entry (Phase 4)
 ; User -> kernel transition via the SYSCALL instruction.
-; On entry (hardware): rcx = return RIP, r11 = return RFLAGS,
-; rax = syscall number, rdi/rsi/rdx = args (unchanged by hardware).
-; Save scratch + rcx/r11, call the C dispatcher, restore, SYSRETQ.
+; Hardware on entry: rcx = return RIP, r11 = return RFLAGS,
+; rax = syscall number, rdi/rsi/rdx = args.
+;
+; Frame layout (top-down): [rbp][stash][rcx(rip)][r11(flags)][rbx][rdi][rsi]
+;                          [rdx][r8][r9][r10][r12][r13][r14][r15]
+; Pops mirror it exactly. The stash slot holds the syscall return value so
+; user registers restore cleanly while rax carries the result to SYSRET.
 
 section .text
 bits 64
@@ -13,6 +17,7 @@ extern syscall_dispatch
 syscall_entry:
     push rbp
     mov rbp, rsp
+    push 0             ; stash slot (return value)
     push rcx           ; return RIP
     push r11           ; return RFLAGS
     push rbx
@@ -27,16 +32,16 @@ syscall_entry:
     push r14
     push r15
 
-    ; Remap SysV args: dispatch(nr, a1, a2, a3) -> rdi, rsi, rdx, rcx
+    ; SysV: dispatch(nr, a1, a2, a3) -> rdi, rsi, rdx, rcx
     mov rcx, rdx       ; a3
     mov rdx, rsi       ; a2
     mov rsi, rdi       ; a1
     mov rdi, rax       ; nr
     call syscall_dispatch
 
-    mov r15, rax       ; stash return value across the pops
+    mov [rbp - 8], rax ; stash result in the dedicated slot
 
-    pop r15            ; (this restores the user's r15, overwriting stash)
+    pop r15
     pop r14
     pop r13
     pop r12
@@ -49,14 +54,7 @@ syscall_entry:
     pop rbx
     pop r11            ; SYSRET rflags
     pop rcx            ; SYSRET rip
+    pop rax            ; return value from stash
     pop rbp
 
-    mov rax, r15
     sysretq
-
-; Register-choreography audit (frame top-down after pushes):
-;   [rbp][rcx(rip)][r11(flags)][rbx][rdi][rsi][rdx][r8][r9][r10][r12][r13][r14][r15]
-; Pops in order restore exactly that sequence. BUT the return value stored
-; in r15 is destroyed by the first pop (restores user r15). Fix documented
-; here and applied: stash goes to a callee-saved slot instead — see v2
-; below the audit note. Keeping the frame honest: we push one extra slot.
