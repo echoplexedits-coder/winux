@@ -1,7 +1,8 @@
-/* WINUX 11 — IDT with full 32-exception coverage (Phase 1).
- * Every exception routes to a named panic so a fault is loud, not silent.
- * Hardware IRQ stubs and the PIT timer arrive in Phase 2; the IDT layout is
- * built now so IRQ registration later is a data change, not a redesign.
+/* WINUX 11 — IDT (Phase 2: exceptions + IRQ registration)
+ *
+ * All 32 CPU exceptions stubbed (Phase 1), plus a public idt_install_irq()
+ * so Phase 2's PIC layer can register vectors 32-47 without rebuilding the
+ * table layout. Every exception still panics loudly.
  */
 
 #include <stdint.h>
@@ -43,7 +44,7 @@ static const char *exception_names[32] = {
     "Reserved 29", "Security", "Reserved 31",
 };
 
-/* Common C handler for all CPU exceptions in Phase 1. */
+/* Common C handler for all CPU exceptions. */
 void isr_general_handler(uint64_t vector, uint64_t err, uint64_t rip) {
     const char *name = vector < 32 ? exception_names[vector] : "Unknown";
     if (vector == 3) { /* breakpoint: informational, not fatal */
@@ -66,6 +67,10 @@ static void set_gate(uint8_t vector, void *handler) {
     g_idt[vector].offset_mid  = (addr >> 16) & 0xFFFF;
     g_idt[vector].offset_high = (addr >> 32) & 0xFFFFFFFF;
     g_idt[vector].zero        = 0;
+}
+
+void idt_install_irq(uint8_t vector, void *handler) {
+    set_gate(vector, handler);
 }
 
 void idt_init(void) {

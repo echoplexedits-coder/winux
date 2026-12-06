@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# WINUX 11 — automated QEMU boot test (BIOS or UEFI).
+# WINUX 11 — automated QEMU boot test (BIOS or UEFI), Phase 2.
 #
-# Boots dist/winux11.iso headless with -serial stdio, waits for the kernel's
-# [WINUX-BOOT-COMPLETE] marker (or [WINUX-PANIC] failure marker), and exits 0
-# only if the marker appeared within the timeout. Results are appended to
-# docs/test-results/<timestamp>-<mode>.log — a test result file is written
-# ONLY from an actual run; no synthetic logs, ever.
+# Boots dist/winux11.iso headless with -serial stdio and requires BOTH:
+#   [WINUX-BOOT-OK]       — subsystems initialised (list grows each phase)
+#   [WINUX-BOOT-COMPLETE] — self-tests passed, kernel idle
+# Phase 2 self-tests (vmm map/read/write, kmalloc round-trip, PIT tick)
+# run before the markers print, so a PASS proves they really executed.
+# [WINUX-PANIC] at any point is an immediate FAIL. Logs go to
+# docs/test-results/<timestamp>-<mode>.log from the actual run only.
 #
 # Usage: tests/qemu-boot-test.sh bios|uefi [iso]
 set -euo pipefail
@@ -34,15 +36,14 @@ echo "[$MODE] booting $ISO (timeout ${TIMEOUT}s)..." | tee "$LOG"
 
 timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_ARGS[@]}" 2>&1 | tee -a "$LOG"
 
-# A successful boot prints [WINUX-BOOT-COMPLETE] and then idles (hlt loop),
-# so QEMU keeps running until timeout kills it. Marker presence decides pass.
-if grep -q '\[WINUX-BOOT-COMPLETE\]' "$LOG"; then
-    echo "PASS [$MODE] marker found" | tee -a "$LOG"
-    exit 0
-elif grep -q '\[WINUX-PANIC\]' "$LOG"; then
+if grep -q '\[WINUX-PANIC\]' "$LOG"; then
     echo "FAIL [$MODE] kernel panic during boot" | tee -a "$LOG"
     exit 1
+elif grep -q '\[WINUX-BOOT-COMPLETE\]' "$LOG" \
+  && grep -q '\[WINUX-BOOT-OK\]' "$LOG"; then
+    echo "PASS [$MODE] markers found; self-tests passed" | tee -a "$LOG"
+    exit 0
 else
-    echo "FAIL [$MODE] no completion marker within ${TIMEOUT}s" | tee -a "$LOG"
+    echo "FAIL [$MODE] no completion markers within ${TIMEOUT}s" | tee -a "$LOG"
     exit 1
 fi
