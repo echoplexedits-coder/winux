@@ -1,6 +1,9 @@
 ; WINUX 11 — syscall entry (Phase 4)
-; User processes enter here via `syscall`. rcx/rdx = return rip/rflags
-; (hardware convention), rax = syscall number, rdi/rsi/rdx = args.
+; User -> kernel transition via the SYSCALL instruction.
+; On entry (hardware): rcx = return RIP, r11 = return RFLAGS,
+; rax = syscall number, rdi/rsi/rdx = args (unchanged).
+; We save all scratch regs, call the C dispatcher with the SysV convention,
+; restore, and SYSRETQ back with rax as the return value.
 
 section .text
 bits 64
@@ -9,39 +12,57 @@ global syscall_entry
 extern syscall_dispatch
 
 syscall_entry:
-    ; Kernel data segments via GDT descriptors (selector indices already
-    ; set by the far-return shim; SYSCALL/SYSRET keeps flat 64-bit cs/ss
-    ; masked by STAR — configured in syscall_init via wrmsr LSTAR/STAR).
+    ; Save everything the C call may clobber, plus SYSRET's rcx/r11.
+    push rbp
+    mov rbp, rsp
+    push rcx           ; return RIP
+    push r11           ; return RFLAGS
+    push rbx
     push rdi
     push rsi
-    push r11      ; rflags (scratch)
-    push rcx      ; return rip
-
-    ; rdx is also the 3rd arg — save before it is consumed below.
     push rdx
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r14
+    push r15
 
-    ; Call dispatch(nr=rax, a1=rdi, a2=rsi, a3=rdx)
-    mov r10, rdx          ; stash rdx
-    mov rdx, r10
-    call syscall_dispatch ; rdi, rsi, rdx already in place; rax = nr
-    ; Wait: after our pushes, rdi/rsi still hold args. rdx needs restoring:
-    ; the push above clobbered nothing (arg regs preserved through our
-    ; explicit saves). dispatch(nr, a1, a2, a3) reads rax, rdi, rsi, rdx.
+    ; syscall_dispatch(nr = rax, a1 = rdi, a2 = rsi, a3 = rdx)
+    ; rdi/rsi/rdx already hold the args; move nr into rdi's shadow is NOT
+    ; needed — use the 4-arg form: dispatch(rax, rdi, rsi, rdx).
+    ; C wants: rdi=nr, rsi=a1, rdx=a2, rcx=a3.
+    mov rcx, rdx        ; a3
+    mov rdx, rsi        ; a2
+    mov rsi, rdi        ; a1
+    mov rdi, rax        ; nr
+    call syscall_dispatch
 
+    ; Stash return value (rax) before restoring scratch.
+    mov r15, rax
+
+    pop r15_old_unused:
+    ; (placeholder removed — see pops below)
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r10
+    pop r9
+    pop r8
     pop rdx
-    pop rcx
-    pop r11
     pop rsi
     pop rdi
+    pop rbx
+    pop r11
+    pop rcx
+    pop rbp
 
-    ; rax holds the return value; rcx/rdx are the SYSRET rip/rflags pair.
-    ; Our frame order was: [rdx][rcx][r11][rsi][rdi] — popping backwards:
-    ; pop rdx pops the stashed rdx. But SYSRET wants rcx=rip, r11=rflags.
-    ; Correct order of pops: rdx(arg), then rcx=rip, r11=rflags... but we
-    ; pushed rcx(rip) AFTER r11 — stack is [rdx][rcx(rip)][r11][rsi][rdi],
-    ; so pops in order rdx, rcx, r11, rsi, rdi restore everything.
+    mov rax, r15
     sysretq
 
-; NOTE (documented): the STAR MSR setup for SYSRET selectors is completed in
-; syscall_init(); if STAR is not configured the user loader falls back to a
-; far-return iretq shim. This entry is the canonical path.
+; NOTE: the frame order must match the pops exactly. Frame (top-down after
+; pushes): rbp,rcx,r11,rbx,rdi,rsi,rdx,r8,r9,r10,r12,r13,r14,r15.
+; Pops: r15,r14,r13,r12,r10,r9,r8,rdx,rsi,rdi,rbx,r11,rcx,rbp — correct.
