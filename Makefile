@@ -3,10 +3,11 @@
 # Targets:
 #   make kernel        cross-compile the kernel to dist/winux
 #   make iso           build dist/winux11.iso + debug ISO + checksums
+#   make testdisk      build dist/testdisk.img (FAT32 persistence test disk)
 #   make run-bios      boot the ISO in QEMU (SeaBIOS)
 #   make run-uefi      boot the ISO in QEMU (OVMF)
-#   make test-bios     headless boot test, BIOS
-#   make test-uefi     headless boot test, UEFI
+#   make test-bios     headless boot test, BIOS (with test disk attached)
+#   make test-uefi     headless boot test, UEFI (with test disk attached)
 #   make test          both boot tests
 #   make clean
 #
@@ -28,7 +29,7 @@ KERNEL_SRCS := kernel/kmain.c kernel/pmm.c kernel/vmm.c kernel/kmalloc.c \
                kernel/console.c kernel/serial.c kernel/kprintf.c \
                kernel/panic.c kernel/gdt.c kernel/idt.c kernel/irq.c \
                kernel/timer.c kernel/font.c kernel/vfs.c kernel/ramfs.c \
-               kernel/string.c
+               kernel/string.c kernel/pci.c kernel/ata.c kernel/fat32.c
 KERNEL_ASMS := kernel/arch/x86_64/entry.s kernel/arch/x86_64/tables.s \
                kernel/arch/x86_64/exceptions.s kernel/arch/x86_64/irq_stubs.s
 
@@ -53,20 +54,25 @@ kernel/%.o: kernel/%.c
 kernel/%.o: kernel/%.s
 	$(AS) $< -o $@
 
+testdisk:
+	./build/make-testdisk.sh
+
 iso: kernel
 	./build/make-iso.sh
 
-run-bios: iso
-	$(QEMU) $(QEMU_MEM) -cdrom dist/winux11.iso -serial stdio
-
-run-uefi: iso
+run-bios: iso testdisk
 	$(QEMU) $(QEMU_MEM) -cdrom dist/winux11.iso \
+		-drive file=dist/testdisk.img,format=raw,if=ide -serial stdio
+
+run-uefi: iso testdisk
+	$(QEMU) $(QEMU_MEM) -cdrom dist/winux11.iso \
+		-drive file=dist/testdisk.img,format=raw,if=ide \
 		-bios $(OVMF_CODE) -serial stdio
 
-test-bios: iso
+test-bios: iso testdisk
 	./tests/qemu-boot-test.sh bios
 
-test-uefi: iso
+test-uefi: iso testdisk
 	./tests/qemu-boot-test.sh uefi
 
 test: test-bios test-uefi
@@ -75,4 +81,4 @@ clean:
 	rm -f $(OBJ) dist/winux
 	rm -rf build/iso_root
 
-.PHONY: all kernel iso run-bios run-uefi test-bios test-uefi test clean
+.PHONY: all kernel iso testdisk run-bios run-uefi test-bios test-uefi test clean
