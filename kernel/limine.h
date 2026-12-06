@@ -1,8 +1,5 @@
-/* WINUX 11 — Limine boot protocol structures (Phase-1 subset).
- * Hand-written to match the Limine boot protocol spec (v8 binary branch).
- * Fields we don't consume yet are kept as reserved placeholders so offsets
- * stay correct; the full limine.h is vendored in Phase 2 once more requests
- * (kernel file, modules, date) are consumed.
+/* WINUX 11 — Limine boot protocol structures (extended for Phase 4).
+ * Subset written to match the Limine boot protocol spec (v8 binary branch).
  */
 
 #ifndef WINUX_LIMINE_H
@@ -18,6 +15,8 @@
 #define LIMINE_MEMMAP_REQUEST_MAGIC      0x67cf3d9du
 #define LIMINE_EXECUTABLE_CMDLINE_REQUEST_MAGIC 0x51968709u
 #define LIMINE_HHDM_REQUEST_MAGIC        0x48dcf1cbu
+#define LIMINE_MODULE_REQUEST_MAGIC       0x3e63e2c5u
+#define LIMINE_KERNEL_ADDRESS_REQUEST_MAGIC 0x0d1f69a6u
 
 #define LIMINE_MEMMAP_USABLE                 0
 #define LIMINE_MEMMAP_RESERVED               1
@@ -71,6 +70,26 @@ struct limine_hhdm_response {
 struct limine_executable_cmdline_response {
     uint64_t revision;
     char *string;
+};
+
+struct limine_module {
+    uint64_t revision;
+    uint64_t address;    /* physical */
+    uint64_t size;
+    char *path;
+    char *cmdline;
+};
+
+struct limine_module_response {
+    uint64_t revision;
+    uint64_t module_count;
+    struct limine_module **modules;
+};
+
+struct limine_kernel_address_response {
+    uint64_t revision;
+    uint64_t physical_base;
+    uint64_t virtual_base;
 };
 
 #endif /* WINUX_LIMINE_H */
