@@ -1,15 +1,15 @@
-/* WINUX 11 — syscall interface (Phase 4, part 1)
+/* WINUX 11 — syscall interface (Phase 4)
  *
- * syscall/sysret-based user/kernel boundary. Number table:
- *   0 write(fd, buf, count)   -> serial/console for now
- *   1 read(fd, buf, count)    -> keyboard queue (blocking yield)
+ * syscall/sysret user/kernel boundary. Number table:
+ *   0 write(fd, buf, count)   -> stdout: console + serial
+ *   1 read(fd, buf, count)    -> keyboard queue (yields while empty)
  *   2 yield()
  *   3 exit(code)
  *   4 getpid()
  *   5 uptime_ms()
  *
- * Phase 4 part 1 registers the dispatcher and validates syscall args in the
- * kernel; the ring-3 ELF loader (next commit) makes user processes use it.
+ * MSRs configured: LSTAR (entry RIP), STAR (SYSRET selectors), FMASK
+ * (rflags mask, keeps IF behaviour sane across the boundary).
  */
 
 #include <stdint.h>
@@ -24,42 +24,54 @@
 #include "serial.h"
 #include "irq.h"
 #include "console.h"
+#include "string.h"
 
-#define SYS_WRITE 0
-#define SYS_READ  1
-#define SYS_YIELD 2
-#define SYS_EXIT  3
+#define SYS_WRITE  0
+#define SYS_READ   1
+#define SYS_YIELD  2
+#define SYS_EXIT   3
 #define SYS_GETPID 4
 #define SYS_UPTIME 5
 
-static bool enabled = false;
+extern void syscall_entry(void);   /* syscall_entry.s */
+
+static inline void wrmsr(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)val;
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile ("wrmsr" : : "a"(lo), "d"(hi), "c"(msr));
+}
+
+static inline uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
 
 void syscall_init(void) {
-    uint64_t efer;
-    __asm__ volatile ("rdmsr" : "=a"(efer) : "c"(0xC0000080));
-    (void)efer;
-    /* Enable SCE (bit 0) in EFER. */
-    __asm__ volatile (
-        "mov $0xC0000080, %%ecx\n"
-        "rdmsr\n"
-        "or $1, %%eax\n"
-        "wrmsr\n"
-        ::: "rax", "rdx", "rcx");
-    enabled = true;
+    /* STAR: SYSRET CS=0x08 selector base -> user CS 0x1B/SS 0x23 layout:
+     * bits 63:48 = SYSRET CS/SS base (0x08 -> user 0x1B|3 / 0x23|3),
+     * bits 47:32 = SYSCALL CS/SS base (0x08 -> kernel 0x08 / 0x10). */
+    uint64_t star = ((uint64_t)0x08 << 48) | ((uint64_t)0x08 << 32);
+    wrmsr(0xC0000081, star);            /* IA32_STAR */
+    wrmsr(0xC0000082, (uint64_t)syscall_entry); /* IA32_LSTAR */
+    wrmsr(0xC0000084, 0);               /* IA32_FMASK: no flag masking */
+
+    /* Enable SCE (syscall/sysret) in EFER. */
+    uint64_t efer = rdmsr(0xC0000080);
+    wrmsr(0xC0000080, efer | 1);
+
     kprintf("  syscall: sysret/syscall interface enabled\n");
 }
 
-/* Entry from user mode: rcx=rip, r11=rflags, rax=nr, args in rdi/rsi/rdx. */
 uint64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3) {
     switch (nr) {
     case SYS_WRITE: {
-        /* fd 1 = stdout (console+serial), others rejected. */
         if (a1 != 1) {
             return (uint64_t)-9; /* EBADF */
         }
         const char *buf = (const char *)a2;
         uint64_t n = 0;
-        for (; n < a3 && buf[n] != '\0'; n++) {
+        for (; n < a3; n++) {
             serial_putc(buf[n]);
             console_putchar(buf[n]);
         }
@@ -74,11 +86,9 @@ uint64_t syscall_dispatch(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3) {
         while (got < a3) {
             uint8_t sc = kbd_pop_scancode();
             if (sc == 0) {
-                task_yield();          /* block until a key arrives */
+                task_yield();
                 continue;
             }
-            /* Break key for now; the scancode->ASCII map joins with the
-             * Phase 5 input stack. */
             buf[got++] = (char)sc;
         }
         return got;
