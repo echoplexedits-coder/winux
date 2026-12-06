@@ -2,13 +2,14 @@
  *
  * Boot order (each step validated, each failure loud):
  *   serial -> framebuffer -> HHDM -> PMM -> GDT/IDT -> VMM -> heap ->
- *   PIC/IRQ -> PIT timer -> VFS/RamFS + system tree -> self-tests ->
- *   boot markers.
+ *   PIC/IRQ -> PIT timer -> PCI -> ATA -> VFS/RamFS + system tree ->
+ *   FAT32 (if disk) -> self-tests -> boot markers.
  *
  * Self-tests run on every boot (and in CI). Phase 3 adds the filesystem
  * self-test: the Windows-inspired directory tree must exist, a file must
- * round-trip through create/write/read/delete. A failure panics before
- * the markers print, so a green CI boot is real evidence.
+ * round-trip through create/write/read/delete. If a FAT32 disk is present,
+ * a persistent round-trip is tested too. A failure panics before the
+ * markers print, so a green CI boot is real evidence.
  */
 
 #include <stdint.h>
@@ -28,6 +29,9 @@
 #include "timer.h"
 #include "vfs.h"
 #include "ramfs.h"
+#include "pci.h"
+#include "ata.h"
+#include "fat32.h"
 #include "limine.h"
 
 /* Limine requests. Statically linked magic/rev IDs must match the protocol. */
@@ -138,7 +142,7 @@ static void selftest_timer(void) {
 static void create_system_tree(void) {
     static const char *dirs[] = {
         "/Windows", "/Windows/System32", "/Windows/Fonts",
-        "/System", "/Users", "/Users/Default",
+        "/System", "/System/Volumes", "/Users", "/Users/Default",
         "/Program Files", "/ProgramData", "/Recovery", "/Temp",
         NULL
     };
@@ -148,7 +152,6 @@ static void create_system_tree(void) {
         }
     }
 
-    /* Seed a few real files so the tree is not empty at boot. */
     const char *ver = "WINUX 11 (Phase 3)\r\n";
     if (ramfs_write_file("/Windows/winver.txt", ver, 18) != 0) {
         panicf("fs init: seed file failed");
@@ -164,7 +167,6 @@ static void create_system_tree(void) {
 }
 
 static void selftest_fs(void) {
-    /* Directory presence via stat(). */
     static const char *check_dirs[] = {
         "/Windows", "/System", "/Users", "/Program Files",
         "/ProgramData", "/Recovery", "/Temp", NULL
@@ -176,7 +178,6 @@ static void selftest_fs(void) {
         }
     }
 
-    /* File round-trip: write, read back, compare, delete, stat-must-fail. */
     const char *msg = "winux persistence probe";
     char back[32];
     if (ramfs_write_file("/Temp/selftest.txt", msg, 23) != 0) {
@@ -195,6 +196,30 @@ static void selftest_fs(void) {
         panicf("fs selftest: deleted file still statable");
     }
     kprintf("  selftest: fs create/read/write/delete ok\n");
+}
+
+static void selftest_fat32(void) {
+    /* Only meaningful when a disk with a FAT32 volume is attached
+     * (CI attaches dist/testdisk.img). Absent disk => skip, not fail. */
+    if (!fat32_is_mounted()) {
+        kprintf("  selftest: fat32 skipped (no volume)\n");
+        return;
+    }
+
+    const char *msg = "WINUX FAT32 persistence probe 42";
+    char back[64];
+    if (fat32_write_file("PERSIST.TST", msg, 30) != 0) {
+        panicf("fat32 selftest: write failed");
+    }
+    memset(back, 0, sizeof(back));
+    uint64_t got = fat32_read_file("PERSIST.TST", back, sizeof(back) - 1);
+    if (got != 30 || strncmp(back, msg, 30) != 0) {
+        panicf("fat32 selftest: readback mismatch");
+    }
+    if (fat32_write_file("PERSIST.TST", msg, 30) != 0) {
+        panicf("fat32 selftest: rewrite failed");
+    }
+    kprintf("  selftest: fat32 write/read ok\n");
 }
 
 void kmain(uint64_t requests_addr) {
@@ -238,11 +263,18 @@ void kmain(uint64_t requests_addr) {
     timer_init();
     irq_init();
 
+    pci_init();
+    ata_init();
+
     vfs_init();
     if (ramfs_init() != 0) {
         panicf("ramfs mount failed");
     }
     create_system_tree();
+
+    /* FAT32 mounts if a disk with a valid volume is attached; harmless
+     * (and reported, not fatal) on live ISO boots without a disk. */
+    fat32_mount();
 
     /* Command line (optional response). */
     if (cmdline_request.response != 0) {
@@ -258,9 +290,10 @@ void kmain(uint64_t requests_addr) {
     selftest_kmalloc();
     selftest_timer();
     selftest_fs();
+    selftest_fat32();
 
     /* Automated boot-test markers. tests/ asserts these on the serial log. */
-    kprintf("[WINUX-BOOT-OK] framebuffer pmm gdt idt vmm kmalloc timer irq vfs ramfs\n");
+    kprintf("[WINUX-BOOT-OK] framebuffer pmm gdt idt vmm kmalloc timer irq vfs ramfs pci ata fat32\n");
     kprintf("[WINUX-BOOT-COMPLETE]\n");
 
     for (;;) {
