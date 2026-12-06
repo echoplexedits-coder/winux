@@ -1,11 +1,8 @@
-/* WINUX 11 — legacy PIC + IRQ routing (Phase 2)
+/* WINUX 11 — legacy PIC + IRQ routing (Phase 4)
  *
- * Remaps the 8259 PICs to vectors 32-47 so hardware IRQs never collide
- * with CPU exceptions, registers the PIT (IRQ0) and PS/2 keyboard (IRQ1)
- * and COM1 (IRQ4) handlers, and enables interrupts for the first time.
- *
- * Phase 2 scope: the tick keeps time and the keyboard starts buffering.
- * The full input stack (mouse, layouts, keymap) is Phase 5–7 territory.
+ * Remaps the 8259 PICs to vectors 32-47, registers the PIT (IRQ0) and
+ * PS/2 keyboard (IRQ1), and enables interrupts. Since Phase 4, the timer
+ * tick also drives the scheduler (schedule() after timer_tick()).
  */
 
 #include <stdint.h>
@@ -15,6 +12,7 @@
 #include "irq.h"
 #include "idt.h"
 #include "timer.h"
+#include "task.h"
 #include "kprintf.h"
 #include "serial.h"
 
@@ -34,7 +32,7 @@ static inline uint8_t inb(uint16_t port) {
     return ret;
 }
 
-/* Keyboard scancode queue — consumed by the future terminal/console task. */
+/* Keyboard scancode queue — consumed by the terminal/console task. */
 #define KBD_QUEUE_SZ 64
 static volatile uint8_t kbd_queue[KBD_QUEUE_SZ];
 static volatile uint64_t kbd_head = 0;
@@ -54,13 +52,10 @@ static void pic_remap(void) {
 void irq_init(void) {
     pic_remap();
 
-    /* Register 16 IRQ stubs (32..47) into the existing IDT. */
     for (uint8_t i = 0; i < 16; i++) {
         idt_install_irq(32 + i, irq_stub_table[i]);
     }
 
-    /* Unmask only IRQ0 (PIT) and IRQ1 (keyboard); COM1 (IRQ4) stays masked —
-     * the serial logger is polling-based and needs no interrupt. */
     uint8_t mask = inb(PIC1_DAT);
     mask &= (uint8_t)~0x03;   /* enable IRQ0 + IRQ1 */
     outb(PIC1_DAT, mask);
@@ -75,6 +70,7 @@ void irq_generic_handler(uint64_t vector) {
     switch (irq) {
     case 0:
         timer_tick();
+        schedule();       /* Phase 4: preemption on the 10ms timeslice */
         break;
     case 1: {
         uint8_t sc = inb(0x60);
@@ -86,8 +82,6 @@ void irq_generic_handler(uint64_t vector) {
         break;
     }
     default:
-        /* Spurious/unhandled IRQs are acked silently; IRQ7/15 spurious
-         * handling refined in the Phase-9 driver pass. */
         break;
     }
 
