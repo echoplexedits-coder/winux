@@ -1,4 +1,4 @@
-# WINUX 11 — top-level Makefile (Phase 2)
+# WINUX 11 — top-level Makefile (Phase 3)
 #
 # Targets:
 #   make kernel        cross-compile the kernel to dist/winux
@@ -27,7 +27,8 @@ OVMF_CODE  ?= /usr/share/ovmf/OVMF_CODE.fd
 KERNEL_SRCS := kernel/kmain.c kernel/pmm.c kernel/vmm.c kernel/kmalloc.c \
                kernel/console.c kernel/serial.c kernel/kprintf.c \
                kernel/panic.c kernel/gdt.c kernel/idt.c kernel/irq.c \
-               kernel/timer.c kernel/font.c
+               kernel/timer.c kernel/font.c kernel/vfs.c kernel/ramfs.c \
+               kernel/string.c
 KERNEL_ASMS := kernel/arch/x86_64/entry.s kernel/arch/x86_64/tables.s \
                kernel/arch/x86_64/exceptions.s kernel/arch/x86_64/irq_stubs.s
 
