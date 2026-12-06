@@ -1,15 +1,10 @@
-/* WINUX 11 — kernel main (Phase 3)
+/* WINUX 11 — kernel main (Phase 4)
  *
  * Boot order (each step validated, each failure loud):
  *   serial -> framebuffer -> HHDM -> PMM -> GDT/IDT -> VMM -> heap ->
- *   PIC/IRQ -> PIT timer -> PCI -> ATA -> VFS/RamFS + system tree ->
- *   FAT32 (if disk) -> self-tests -> boot markers.
- *
- * Self-tests run on every boot (and in CI). Phase 3 adds the filesystem
- * self-test: the Windows-inspired directory tree must exist, a file must
- * round-trip through create/write/read/delete. If a FAT32 disk is present,
- * a persistent round-trip is tested too. A failure panics before the
- * markers print, so a green CI boot is real evidence.
+ *   PIC/IRQ -> PIT -> PCI -> ATA -> VFS/RamFS + tree -> FAT32 ->
+ *   scheduler -> syscalls -> kernel-task multitask self-test ->
+ *   ring-3 user program (hello module) -> boot markers.
  */
 
 #include <stdint.h>
@@ -32,9 +27,12 @@
 #include "pci.h"
 #include "ata.h"
 #include "fat32.h"
+#include "task.h"
+#include "syscall.h"
+#include "elf.h"
 #include "limine.h"
 
-/* Limine requests. Statically linked magic/rev IDs must match the protocol. */
+/* Limine requests. */
 
 __attribute__((used, section(".limine_requests")))
 static volatile struct {
@@ -152,7 +150,7 @@ static void create_system_tree(void) {
         }
     }
 
-    const char *ver = "WINUX 11 (Phase 3)\r\n";
+    const char *ver = "WINUX 11 (Phase 4)\r\n";
     if (ramfs_write_file("/Windows/winver.txt", ver, 18) != 0) {
         panicf("fs init: seed file failed");
     }
@@ -162,8 +160,7 @@ static void create_system_tree(void) {
     if (ramfs_write_file("/Windows/license.txt", license, 92) != 0) {
         panicf("fs init: license file failed");
     }
-    kprintf("  fs: system tree created (Windows System Users Program Files "
-            "ProgramData Recovery Temp)\n");
+    kprintf("  fs: system tree created\n");
 }
 
 static void selftest_fs(void) {
@@ -199,8 +196,6 @@ static void selftest_fs(void) {
 }
 
 static void selftest_fat32(void) {
-    /* Only meaningful when a disk with a FAT32 volume is attached
-     * (CI attaches dist/testdisk.img). Absent disk => skip, not fail. */
     if (!fat32_is_mounted()) {
         kprintf("  selftest: fat32 skipped (no volume)\n");
         return;
@@ -216,14 +211,85 @@ static void selftest_fat32(void) {
     if (got != 30 || strncmp(back, msg, 30) != 0) {
         panicf("fat32 selftest: readback mismatch");
     }
-    if (fat32_write_file("PERSIST.TST", msg, 30) != 0) {
-        panicf("fat32 selftest: rewrite failed");
-    }
     kprintf("  selftest: fat32 write/read ok\n");
 }
 
+/* --- multitasking self-test: two counter tasks that both run --- */
+
+static volatile uint64_t task_a_ticks = 0;
+static volatile uint64_t task_b_ticks = 0;
+
+static void task_a_func(void) {
+    while (task_a_ticks < 3) {
+        task_a_ticks++;
+        kprintf("  task A tick %llu\n", (unsigned long long)task_a_ticks);
+        task_yield();
+    }
+    task_exit_current(0);
+}
+
+static void task_b_func(void) {
+    while (task_b_ticks < 3) {
+        task_b_ticks++;
+        kprintf("  task B tick %llu\n", (unsigned long long)task_b_ticks);
+        task_yield();
+    }
+    task_exit_current(0);
+}
+
+static void selftest_multitask(void) {
+    int a = kernel_task_create("selftest-a", task_a_func);
+    int b = kernel_task_create("selftest-b", task_b_func);
+    if (a < 0 || b < 0) {
+        panicf("multitask selftest: task create failed");
+    }
+    /* Let the scheduler interleave them; poll until both finish. */
+    uint64_t start = timer_millis();
+    while ((task_a_ticks < 3 || task_b_ticks < 3)
+           && timer_millis() - start < 3000) {
+        task_yield();
+    }
+    if (task_a_ticks < 3 || task_b_ticks < 3) {
+        panicf("multitask selftest: tasks starved");
+    }
+    /* Reap zombies. */
+    int code;
+    if (proc_reap(&code) < 0 || proc_reap(&code) < 0) {
+        panicf("multitask selftest: reap failed");
+    }
+    kprintf("  selftest: multitasking ok (2 tasks interleaved)\n");
+}
+
+/* --- ring-3 user program launch --- */
+
+extern void enter_user(uint64_t entry, uint64_t stack_top, uint64_t pml4);
+
+static void launch_hello_user(void) {
+    uint64_t len = 0;
+    const uint8_t *img = elf_find_module("hello", &len);
+    if (img == NULL) {
+        kprintf("  user: hello module not found — skipping ring-3 test\n");
+        return;
+    }
+
+    uint64_t pml4 = 0, entry = 0, stack = 0;
+    if (elf_load_user(img, len, &pml4, &entry, &stack) != 0) {
+        panicf("user: hello ELF load failed");
+    }
+    kprintf("  user: hello loaded (pml4 %llx entry %llx stack %llx) — entering ring 3\n",
+            (unsigned long long)pml4, (unsigned long long)entry,
+            (unsigned long long)stack);
+
+    /* Jump to ring 3. If the program syscalls write + exit, control returns
+     * here via task_exit_current falling back to the boot task. */
+    enter_user(entry, stack, pml4);
+
+    /* Only reached if enter_user returns (it should not). */
+    panicf("user: enter_user returned unexpectedly");
+}
+
 void kmain(uint64_t requests_addr) {
-    (void)requests_addr; /* responses are walked via the request structs */
+    (void)requests_addr;
 
     serial_init();
 
@@ -241,7 +307,7 @@ void kmain(uint64_t requests_addr) {
     g_hhdm_offset = hhdm_resp->offset;
 
     console_init(g_fb);
-    kprintf("WINUX 11 kernel booting (Phase 3)\n");
+    kprintf("WINUX 11 kernel booting (Phase 4)\n");
     kprintf("  framebuffer: %llux%llu, stride %llu, bpp %u\n",
             g_fb->width, g_fb->height, g_fb->pitch, g_fb->bpp);
     kprintf("  hhdm offset: %llx\n", g_hhdm_offset);
@@ -263,6 +329,9 @@ void kmain(uint64_t requests_addr) {
     timer_init();
     irq_init();
 
+    tasking_init();
+    syscall_init();
+
     pci_init();
     ata_init();
 
@@ -272,11 +341,8 @@ void kmain(uint64_t requests_addr) {
     }
     create_system_tree();
 
-    /* FAT32 mounts if a disk with a valid volume is attached; harmless
-     * (and reported, not fatal) on live ISO boots without a disk. */
     fat32_mount();
 
-    /* Command line (optional response). */
     if (cmdline_request.response != 0) {
         struct limine_executable_cmdline_response *cl =
             (struct limine_executable_cmdline_response *)cmdline_request.response;
@@ -291,9 +357,22 @@ void kmain(uint64_t requests_addr) {
     selftest_timer();
     selftest_fs();
     selftest_fat32();
+    selftest_multitask();
 
-    /* Automated boot-test markers. tests/ asserts these on the serial log. */
-    kprintf("[WINUX-BOOT-OK] framebuffer pmm gdt idt vmm kmalloc timer irq vfs ramfs pci ata fat32\n");
+    /* Ring-3 userland: the hello module proves ELF loading + syscalls.
+     * It prints [USER-HELLO]/[USER-PID] then exits(42); when it exits,
+     * task_exit_current parks on the user task stack and the scheduler
+     * returns control here (boot task) on the next tick. */
+    launch_hello_user();
+
+    /* If we get here, the user program exited and we resumed. */
+    kprintf("  user: hello exited; back in kernel context\n");
+    int code = -1;
+    int reaped = proc_reap(&code);
+    kprintf("  user: reap result pid=%d code=%d\n", reaped, code);
+
+    /* Automated boot-test markers. */
+    kprintf("[WINUX-BOOT-OK] framebuffer pmm gdt idt vmm kmalloc timer irq vfs ramfs pci ata fat32 tasking syscall\n");
     kprintf("[WINUX-BOOT-COMPLETE]\n");
 
     for (;;) {

@@ -1,16 +1,9 @@
-/* WINUX 11 — virtual memory manager (Phase 2: PML4 paging)
+/* WINUX 11 — virtual memory manager (Phase 4)
  *
- * Layered on the PMM. Owns a kernel PML4 that permanently keeps the Limine
- * higher-half direct map (all physical memory at HHDM offset) and can map
- * arbitrary (virt -> phys) 2MiB-page regions for kernel use. User address
- * spaces arrive in Phase 4 (per-process PML4 + copy-on-write later).
- *
- * Design notes:
- *  - 4-level paging, 2MiB huge pages for the HHDM; 4KiB pages otherwise.
- *  - The kernel HHDM never changes after boot: it is the direct map.
- *  - All page-table pages are physical addresses from the PMM; the code
- *    always dereferences them through the (bootloader-provided, still valid)
- *    HHDM, and the new CR3 install preserves that mapping.
+ * Layered on the PMM. Owns the kernel PML4 (HHDM as 2MiB huge pages) and,
+ * since Phase 4, maps pages into *any* PML4 — the user-space builder for
+ * per-process address spaces. All table access goes through the HHDM with
+ * physical addresses; CR3 installs use physical addresses directly.
  */
 
 #include <stdint.h>
@@ -61,7 +54,6 @@ static int level_index(uint64_t vaddr, int level) {
     return (int)((vaddr >> (12 + 9 * level)) & 0x1FF);
 }
 
-/* Walk one level, allocating the next table if missing. Returns its phys. */
 static uint64_t walk_create(uint64_t table_phys, int idx) {
     uint64_t entry = entry_read(table_phys, idx);
     if (!(entry & PRESENT)) {
@@ -85,14 +77,10 @@ void vmm_init(void) {
     kernel_pml4_phys = pmm_alloc_page();
     zero_table(kernel_pml4_phys);
 
-    /* Recreate the HHDM (all physical memory at g_hhdm_offset) with 2MiB
-     * huge pages, conservatively covering the first 4 GiB — QEMU test setups
-     * are well below that; larger physical machines get extended in Phase 4. */
     for (uint64_t phys = 0; phys < (4ULL << 30); phys += HUGE_SIZE) {
         vmm_map_huge(g_hhdm_offset + phys, phys, VMM_FLAGS_KERNEL);
     }
 
-    /* Install our PML4. CR3 wants the physical address. */
     __asm__ volatile ("mov %0, %%cr3" : : "r"(kernel_pml4_phys) : "memory");
 
     kprintf("  vmm: kernel PML4 active (phys %llx), hhdm %llx\n",
@@ -100,11 +88,26 @@ void vmm_init(void) {
             (unsigned long long)g_hhdm_offset);
 }
 
+uint64_t vmm_kernel_pml4_phys_get(void) {
+    return kernel_pml4_phys;
+}
+
+/* Map into an explicit address space (kernel if pml4==0). */
+static uint64_t resolve_root(uint64_t pml4_phys) {
+    return pml4_phys == 0 ? kernel_pml4_phys : pml4_phys;
+}
+
 void vmm_map_page(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
+    vmm_map_page_in(0, vaddr, paddr, flags);
+}
+
+void vmm_map_page_in(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr,
+                     uint64_t flags) {
     if (vaddr & 0xFFF) { panicf("vmm: unaligned vaddr"); }
     if (paddr & 0xFFF) { panicf("vmm: unaligned paddr"); }
 
-    uint64_t pdpt = walk_create(kernel_pml4_phys, level_index(vaddr, 3));
+    uint64_t root = resolve_root(pml4_phys);
+    uint64_t pdpt = walk_create(root, level_index(vaddr, 3));
     uint64_t pd   = walk_create(pdpt, level_index(vaddr, 2));
     uint64_t pt   = walk_create(pd,   level_index(vaddr, 1));
 
